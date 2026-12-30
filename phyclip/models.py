@@ -583,6 +583,8 @@ class PHyCLIP(MERU):
         product_metric: str = "l1",
         pixel_mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
         pixel_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+        eta_inter: float = 0.7,
+        eta_intra: float = 1.2,
     ):
         super().__init__(
             visual,
@@ -596,6 +598,8 @@ class PHyCLIP(MERU):
             pixel_mean,
             pixel_std,
         )
+
+        self.eta_inter, self.eta_intra = eta_inter, eta_intra  # aperture scales
 
         # Store box usage flag
         self.use_boxes = use_boxes
@@ -901,8 +905,8 @@ class PHyCLIP(MERU):
         cross_text_entailment_loss = torch.tensor(0.0, device=self.device)
 
         # Hyperparameters for apertures (from HyCoCLIP)
-        _global_aperture_thresh = 0.7  # inter-modal
-        _local_aperture_thresh = 1.2  # intra-modal
+        _global_aperture_thresh = self.eta_inter  # inter-modal
+        _local_aperture_thresh = self.eta_intra  # intra-modal
 
         # Compute text -> image entailment loss using mean
         # Text is the superior concept (more general), image is subordinate (more specific)
