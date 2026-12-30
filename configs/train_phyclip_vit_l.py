@@ -72,7 +72,7 @@ optim = dict(
         params=L(set_weight_decay_per_param)(
             weight_decay="${..weight_decay}",
             gain_bias_decay=0.0,
-            exclude_params=["logit_scale", "visual_alpha", "textual_alpha", "curv"],
+            exclude_params=["logit_scale", "visual_alpha", "textual_alpha", "curv", "concept_alphas"],
         ),
         lr=5e-4,
         betas=(0.9, 0.98),
@@ -88,6 +88,7 @@ optim = dict(
 train = dict(
     seed=0,
     amp=True,
+    amp_dtype="bfloat16",  # "bfloat16" (default) or "float16" (upstream fp16 recipe)
     total_batch_size=768,
     num_iterations=500000,
     cudnn_benchmark=True,

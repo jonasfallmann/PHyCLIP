@@ -85,6 +85,8 @@ parser.add_argument(
     help="URL of the main process in distributed training, it defaults to "
     "localhost for single-machine training.",
 )
+parser.add_argument("--output-dir", default=None, help="Output directory; default: generated from the config (phyclip/utils/directory.py).")
+parser.add_argument("--no-eval", action="store_true", help="Do not queue the in-training evaluation (scripts/evaluate.py) of each checkpoint.")
 parser.add_argument(
     "overrides", nargs="...", default=[], help="Config overrides (key-value pairs)."
 )
@@ -124,7 +126,7 @@ def main(_A: argparse.Namespace):
     _C = LazyConfig.apply_overrides(_C, _A.overrides)
 
     # Generate output directory name dynamically if not specified
-    output_dir = generate_output_dir_name(_C)
+    output_dir = _A.output_dir or generate_output_dir_name(_C)
 
     # Handle config loading for resume
     output_dir = Path(output_dir)
@@ -216,7 +218,7 @@ def main(_A: argparse.Namespace):
     optimizer = LazyFactory.build_optimizer(_C, model)
     scheduler = LazyFactory.build_lr_scheduler(_C, optimizer)
     scaler = GradScaler(
-        enabled=_C.train.amp,
+        enabled=_C.train.amp and _C.train.amp_dtype == "float16",
     )
 
     checkpoint_manager = CheckpointManager(
@@ -235,6 +237,7 @@ def main(_A: argparse.Namespace):
     # -------------------------------------------------------------------------
     #   TRAINING LOOP
     # -------------------------------------------------------------------------
+    amp_skipped_total = 0
     for iteration in range(start_iteration + 1, _C.train.num_iterations + 1):
         data_time = time.perf_counter()
         batch = next(dataloader_iter)
@@ -243,7 +246,7 @@ def main(_A: argparse.Namespace):
         timer.tic()
         optimizer.zero_grad()
         # with amp.autocast(enabled=_C.train.amp):
-        with torch.autocast(device_type="cuda", enabled=_C.train.amp):
+        with torch.autocast(device_type="cuda", dtype={"bfloat16": torch.bfloat16, "float16": torch.float16}[_C.train.amp_dtype], enabled=_C.train.amp):
             # Get image and text (tokens) from batch and pass through model.
 
             # Check if the model is HyCoCLIP, accounting for DDP wrapping
@@ -281,9 +284,16 @@ def main(_A: argparse.Namespace):
             loss = output_dict["loss"]
 
         scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scheduler.step()
+        scaler.unscale_(optimizer)  # no-op when the scaler is disabled (bf16); in fp16, step() will not unscale again
+        grad_norm = torch.nn.utils.clip_grad_norm_(  # returns the norm, clips nothing
+            model.parameters(), max_norm=float("inf"),
+            error_if_nonfinite=not scaler.is_enabled(),  # bf16: a non-finite gradient stops the run instead of reaching AdamW
+        )
+        scale_before = scaler.get_scale()
+        scaler.step(optimizer)  # bf16: always optimizer.step(); fp16: skipped on overflow
         scaler.update()
+        amp_skipped_total += int(scaler.get_scale() < scale_before)  # stays 0 in bf16; in fp16 the scale only drops on a skipped step
+        scheduler.step()
         timer.toc()
 
         # Log statistics to terminal and tensorboard.
@@ -297,6 +307,14 @@ def main(_A: argparse.Namespace):
             for key, value in output_dict["logging"].items():
                 if not (isinstance(value, list) or isinstance(value, dict)):
                     log_str += f" [{key} {value:.3f}]"
+            _m = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+            _alphas = {name: [p.detach().exp().item() for p in getattr(_m, f"{name}_concept_alphas")]
+                       for name in ("visual", "textual")}
+            _curvs = output_dict["logging"]["curv"]  # 64 clamped curvatures used by this forward
+            log_str += (f" [lr {scheduler.get_last_lr()[0]:.4g}] [grad_norm {grad_norm.item():.4g}]"
+                        f" [amp_skipped_total {amp_skipped_total}]")
+            for name, vals in [("curv", [float(c) for c in _curvs])] + [(f"{k}_alpha", v) for k, v in _alphas.items()]:
+                log_str += f" [{name} min/mean/max {min(vals):.3f}/{sum(vals) / len(vals):.3f}/{max(vals):.3f}]"
 
             logger.info(log_str)
 
@@ -309,6 +327,10 @@ def main(_A: argparse.Namespace):
                     },
                     "type": "scalar",
                 }
+                log_data["scalar"]["train/grad_norm"] = grad_norm.item()
+                log_data["scalar"]["train/amp_skipped_total"] = amp_skipped_total
+                for name, vals in _alphas.items():
+                    process_logging_value(log_data, "alpha", name, vals)  # alpha/visual_000 .. alpha/textual_063
 
                 for name, _value in output_dict["logging"].items():
                     prefix = (
@@ -334,16 +356,17 @@ def main(_A: argparse.Namespace):
             checkpoint_manager.step(iteration)
 
             # Send evaluation job
-            try:
-                checkpoint_path = output_dir / f"checkpoint_{iteration:08d}.pth"
-                yaml_config_path = output_dir / "config.yaml"
+            if not _A.no_eval:
+                try:
+                    checkpoint_path = output_dir / f"checkpoint_{iteration:08d}.pth"
+                    yaml_config_path = output_dir / "config.yaml"
 
-                evaluation_input_queue.put(
-                    (str(checkpoint_path), str(yaml_config_path), iteration)
-                )
-                logger.info(f"Queued evaluation job for iteration {iteration}")
-            except Exception as e:
-                logger.error(f"Error in queueing evaluation job: {str(e)}")
+                    evaluation_input_queue.put(
+                        (str(checkpoint_path), str(yaml_config_path), iteration)
+                    )
+                    logger.info(f"Queued evaluation job for iteration {iteration}")
+                except Exception as e:
+                    logger.error(f"Error in queueing evaluation job: {str(e)}")
 
     # Save the final checkpoint.
     if dist.is_main_process():

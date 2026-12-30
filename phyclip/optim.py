@@ -107,7 +107,7 @@ def set_weight_decay_per_param(
             # Record current parameter as "visited".
             already_added_parameters.add(p)
 
-            if any([exclude_name in name for exclude_name in exclude_params]):
+            if any([exclude_name in f"{prefix}.{name}" for exclude_name in exclude_params]):
                 # Check the exclude substrings in parameter name.
                 params["excluded"].append(p)
             elif isinstance(module, norm_classes) or "bias" in name:

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.py[cod]
+*.so
+*.egg-info/
+dist/
+build/
+conformance_inspect.txt
